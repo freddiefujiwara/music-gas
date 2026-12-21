@@ -103,6 +103,178 @@ export const TRACK_NAME_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*\.mp3$/;
 export const TRACKS_CACHE_KEY = 'tracks-map-v1';
 export const TRACKS_CACHE_TTL_SECONDS = 600;
 
+// --- UrlFetch usage meter -------------------------------------------
+// Counts UrlFetchApp.fetch / fetchAll calls per Pacific-time day in
+// script properties (urlfetch_count_YYYY-MM-DD, last 14 days kept),
+// so daily quota consumption can be read back via the authenticated
+// action=urlfetch_stats. Metering is best-effort: any failure is
+// swallowed and never blocks the real request, and metering itself
+// uses no UrlFetch.
+export const urlFetchPacificDate_ = (date = new Date()) => {
+  try {
+    if (typeof Utilities !== 'undefined' && Utilities
+      && typeof Utilities.formatDate === 'function') {
+      return Utilities.formatDate(date, 'America/Los_Angeles', 'yyyy-MM-dd');
+    }
+  } catch (e) { /* fall through to Intl */ }
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Los_Angeles',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(date);
+  const part = (type) => parts.find((p) => p.type === type).value;
+  return `${part('year')}-${part('month')}-${part('day')}`;
+};
+
+// Counts are buffered in execution memory and written to script
+// properties only on flush: when 50 or more are pending, when the
+// next fetch happens 10+ seconds after the first pending count and
+// 20 or more are pending, when stats are read (any pending count),
+// and at the exit of the main entry points (doGet/doPost and the
+// main triggers) when 20 or more are pending. Below 20 pending at
+// exit (or on the 10-second check) the counts are discarded without
+// touching properties, so a one-fetch execution does no property
+// read/write at all. Metering is therefore best-effort and
+// under-counts small executions; it must never break the main flow.
+// A flush is one getProperty + one setProperty per pending day
+// (normally one day), held under the script lock so concurrent
+// executions cannot overwrite each other's increments.
+let urlFetchPending_ = {};
+let urlFetchPendingTotal_ = 0;
+let urlFetchPendingSinceMs_ = 0;
+let urlFetchPrunedDate_ = '';
+
+const URLFETCH_FLUSH_MIN_PENDING_ = 20;
+
+const discardUrlFetchPending_ = () => {
+  urlFetchPending_ = {};
+  urlFetchPendingTotal_ = 0;
+  urlFetchPendingSinceMs_ = 0;
+};
+
+export const flushUrlFetchCount_ = () => {
+  let lock = null;
+  let lockAcquired = false;
+  try {
+    if (!urlFetchPendingTotal_) return true;
+    if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return false;
+    // Serialize the get+set below under the script lock so concurrent
+    // executions cannot read the same current value and overwrite
+    // each other's increments. If this execution already holds the
+    // script lock, the flush is already serialized and must not
+    // release the outer lock. If the lock cannot be obtained
+    // quickly, discard the pending counts (best-effort under-count)
+    // rather than block the main flow or write unlocked. Where
+    // LockService is unavailable (tests, other environments), flush
+    // without it instead of breaking.
+    try {
+      if (typeof LockService !== 'undefined' && LockService && LockService.getScriptLock) {
+        lock = LockService.getScriptLock();
+      }
+    } catch (err) { lock = null; }
+    if (lock && typeof lock.tryLock === 'function') {
+      let alreadyHeld = false;
+      try {
+        alreadyHeld = typeof lock.hasLock === 'function' && lock.hasLock();
+      } catch (err) { alreadyHeld = false; }
+      if (!alreadyHeld) {
+        let obtained = false;
+        try { obtained = lock.tryLock(1000); } catch (err) { obtained = false; }
+        if (!obtained) {
+          discardUrlFetchPending_();
+          return false;
+        }
+        lockAcquired = true;
+      }
+    }
+    const properties = PropertiesService.getScriptProperties();
+    Object.keys(urlFetchPending_).sort().forEach((date) => {
+      const key = 'urlfetch_count_' + date;
+      const current = parseInt(properties.getProperty(key) || '0', 10);
+      properties.setProperty(key, String((Number.isNaN(current) ? 0 : current) + urlFetchPending_[date]));
+      urlFetchPendingTotal_ -= urlFetchPending_[date];
+      delete urlFetchPending_[date];
+    });
+    if (!urlFetchPendingTotal_) urlFetchPendingSinceMs_ = 0;
+    // Prune keys older than the most recent 14 days (today + 13),
+    // at most once per Pacific day per execution.
+    const today = urlFetchPacificDate_();
+    if (urlFetchPrunedDate_ !== today && properties.getProperties && properties.deleteProperty) {
+      urlFetchPrunedDate_ = today;
+      const cutoffMs = Date.parse(`${today}T00:00:00Z`) - 13 * 24 * 60 * 60 * 1000;
+      Object.keys(properties.getProperties() || {}).forEach((k) => {
+        const match = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+        if (match && Date.parse(`${match[1]}T00:00:00Z`) < cutoffMs) {
+          properties.deleteProperty(k);
+        }
+      });
+    }
+    return !urlFetchPendingTotal_;
+  } catch (err) { /* metering must never break the main flow */ return false; } finally {
+    if (lockAcquired && lock && typeof lock.releaseLock === 'function') {
+      try { lock.releaseLock(); } catch (err) { /* ignore */ }
+    }
+  }
+};
+
+// Entry-point exit flush: only write properties when at least 20
+// counts are pending. Smaller pending counts are discarded, so a
+// one-fetch execution does no property read/write at all; metering
+// is best-effort and under-counts such small executions.
+export const flushUrlFetchCountAtExit_ = () => {
+  if (urlFetchPendingTotal_ < URLFETCH_FLUSH_MIN_PENDING_) {
+    discardUrlFetchPending_();
+    return true;
+  }
+  return flushUrlFetchCount_();
+};
+
+export const recordUrlFetch_ = (count = 1) => {
+  try {
+    const n = Math.floor(Number(count));
+    if (!Number.isFinite(n) || n < 1) return;
+    const nowMs = Date.now();
+    if (urlFetchPendingTotal_ >= URLFETCH_FLUSH_MIN_PENDING_ && urlFetchPendingSinceMs_
+      && nowMs - urlFetchPendingSinceMs_ >= 10000
+      && !flushUrlFetchCount_()) {
+      // Back off after a failed flush instead of retrying the
+      // property write on every following fetch.
+      urlFetchPendingSinceMs_ = nowMs;
+    }
+    if (!urlFetchPendingTotal_) urlFetchPendingSinceMs_ = nowMs;
+    const date = urlFetchPacificDate_(new Date(nowMs));
+    urlFetchPending_[date] = (urlFetchPending_[date] || 0) + n;
+    urlFetchPendingTotal_ += n;
+    if (urlFetchPendingTotal_ >= 50) flushUrlFetchCount_();
+  } catch (err) { /* metering must never break the main flow */ }
+};
+
+export const getUrlFetchStats_ = () => {
+  flushUrlFetchCount_();
+  const counts = {};
+  try {
+    const all = PropertiesService.getScriptProperties().getProperties() || {};
+    Object.keys(all).sort().forEach((k) => {
+      const m = /^urlfetch_count_(\d{4}-\d{2}-\d{2})$/.exec(k);
+      if (!m) return;
+      const n = parseInt(all[k], 10);
+      if (Number.isFinite(n)) counts[m[1]] = n;
+    });
+  } catch (err) { /* return whatever was collected */ }
+  return { ok: true, counts };
+};
+
+export const meteredUrlFetch_ = (url, options) => {
+  recordUrlFetch_(1);
+  return options === undefined
+    ? UrlFetchApp.fetch(url)
+    : UrlFetchApp.fetch(url, options);
+};
+
+export const meteredUrlFetchAll_ = (requests) => {
+  recordUrlFetch_(Array.isArray(requests) ? requests.length : 0);
+  return UrlFetchApp.fetchAll(requests);
+};
+
 /**
  * The name of the track folder inside "API". Defaults to
  * "music" and can be overridden with the MUSIC_FOLDER_NAME
@@ -181,9 +353,13 @@ export const getTracks_ = () => {
 };
 
 export const doGet = (e) => {
-  const { o: output } = (e && e.parameter) || {};
-  if (output === 'rss') return serveRss_();
-  return json_({ ok: false, error: 'unknown output' });
+  try {
+    const { o: output } = (e && e.parameter) || {};
+    if (output === 'rss') return serveRss_();
+    return json_({ ok: false, error: 'unknown output' });
+  } finally {
+    flushUrlFetchCountAtExit_();
+  }
 };
 
 /** -----------------------------
@@ -394,12 +570,12 @@ export const verifyIdToken_ = (idToken) => {
   const tokenInfoUrl = `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`;
   let res;
   try {
-    res = UrlFetchApp.fetch(tokenInfoUrl, { muteHttpExceptions: true });
+    res = meteredUrlFetch_(tokenInfoUrl, { muteHttpExceptions: true });
   } catch (err) {
     // A transport-level failure (DNS, connection) is transient;
     // retry once before giving up. HTTP-level failures arrive as
     // a response (muteHttpExceptions) and are not retried.
-    res = UrlFetchApp.fetch(tokenInfoUrl, { muteHttpExceptions: true });
+    res = meteredUrlFetch_(tokenInfoUrl, { muteHttpExceptions: true });
   }
   if (res.getResponseCode() !== 200) throw new Error('token verification failed');
   const payload = JSON.parse(res.getContentText());
@@ -804,7 +980,7 @@ export const syncArchiveMeta_ = (track) => {
   const desired = archiveMetaValues_(track);
   let current = {};
   try {
-    const read = UrlFetchApp.fetch(
+    const read = meteredUrlFetch_(
       `${ARCHIVE_METADATA_BASE_URL}/${encodeURIComponent(identifier)}`,
       { muteHttpExceptions: true },
     );
@@ -826,7 +1002,7 @@ export const syncArchiveMeta_ = (track) => {
   if (!patch.length) return { status: 'ok' };
   let res;
   try {
-    res = UrlFetchApp.fetch(
+    res = meteredUrlFetch_(
       `${ARCHIVE_METADATA_BASE_URL}/${encodeURIComponent(identifier)}`,
       {
         method: 'post',
@@ -863,7 +1039,7 @@ export const syncArchiveMeta_ = (track) => {
 export const checkArchive_ = (file) => {
   const name = cellText_(file);
   try {
-    const res = UrlFetchApp.fetch(
+    const res = meteredUrlFetch_(
       `${ARCHIVE_METADATA_BASE_URL}/${encodeURIComponent(archiveIdentifier_(name))}`,
       { muteHttpExceptions: true },
     );
@@ -892,7 +1068,7 @@ export const uploadToArchive_ = (track, driveFile) => {
   const bytes = driveFile.getBlob().getBytes();
   let res;
   try {
-    res = UrlFetchApp.fetch(
+    res = meteredUrlFetch_(
       `${ARCHIVE_S3_BASE_URL}/${encodeURIComponent(identifier)}/${encodeURIComponent(track.file)}`,
       {
         method: 'put',
@@ -991,7 +1167,7 @@ export const authError_ = (err) => {
   });
 };
 
-export const doPost = (e) => {
+const doPostInner_ = (e) => {
   let body;
   try {
     body = JSON.parse((e && e.postData && e.postData.contents) || '');
@@ -1025,12 +1201,18 @@ export const doPost = (e) => {
 
   // Issuing and revoking access links requires owner proof
   // (the Google ID token, or the owner session from it); a
-  // share token cannot mint more credentials.
-  if (body.action === 'issue_share' || body.action === 'revoke_share') {
+  // share token cannot mint more credentials. Reading the
+  // UrlFetch consumption counts is owner-only for the same
+  // reason: a share token does not qualify.
+  if (body.action === 'issue_share' || body.action === 'revoke_share'
+    || body.action === 'urlfetch_stats') {
     try {
       requireOwnerAuth_(body);
     } catch (err) {
       return authError_(err);
+    }
+    if (body.action === 'urlfetch_stats') {
+      return json_(getUrlFetchStats_());
     }
     try {
       const result = withScriptLock_(() => {
@@ -1147,6 +1329,14 @@ export const doPost = (e) => {
     return json_({ ok: false, error: err.message });
   }
   return json_({ ok: false, error: 'unknown action' });
+};
+
+export const doPost = (e) => {
+  try {
+    return doPostInner_(e);
+  } finally {
+    flushUrlFetchCountAtExit_();
+  }
 };
 
 export const json_ = (obj) => ContentService
