@@ -13,6 +13,7 @@ const pacificFormatDate = (date, timeZone) => {
 };
 
 beforeEach(() => {
+  delete global.LockService;
   // Flush buffered counts left over from a previous test into a
   // throwaway store before installing this test's store.
   global.PropertiesService = {
@@ -136,16 +137,81 @@ describe('UrlFetch meter', () => {
     expect(store['urlfetch_count_2026-12-21']).toBe('50');
   });
 
-  it('flushes on the next fetch 10+ seconds after the first pending count', () => {
+  it('flushes 10+ seconds after the first pending count only once 20 are pending', () => {
     Code.meteredUrlFetch_('https://example.com/');
     vi.advanceTimersByTime(9999);
     Code.meteredUrlFetch_('https://example.com/');
     expect(store['urlfetch_count_2026-12-21']).toBeUndefined();
     vi.advanceTimersByTime(1);
+    // 10+ seconds elapsed but only 2 pending (< 20): no flush.
     Code.meteredUrlFetch_('https://example.com/');
-    expect(store['urlfetch_count_2026-12-21']).toBe('2');
+    expect(store['urlfetch_count_2026-12-21']).toBeUndefined();
+    for (let i = 0; i < 17; i += 1) Code.meteredUrlFetch_('https://example.com/');
+    expect(store['urlfetch_count_2026-12-21']).toBeUndefined();
+    // Now 20 are pending and 10+ seconds have elapsed: the next
+    // fetch flushes the 20; the newest count stays buffered.
+    Code.meteredUrlFetch_('https://example.com/');
+    expect(store['urlfetch_count_2026-12-21']).toBe('20');
     Code.flushUrlFetchCount_();
-    expect(store['urlfetch_count_2026-12-21']).toBe('3');
+    expect(store['urlfetch_count_2026-12-21']).toBe('21');
+  });
+
+  it('discards fewer than 20 pending at entry exit, flushes at 20', () => {
+    for (let i = 0; i < 19; i += 1) Code.meteredUrlFetch_('https://example.com/');
+    Code.flushUrlFetchCountAtExit_();
+    expect(store['urlfetch_count_2026-12-21']).toBeUndefined();
+    // Discarded, not kept for a later flush.
+    Code.flushUrlFetchCount_();
+    expect(store['urlfetch_count_2026-12-21']).toBeUndefined();
+    for (let i = 0; i < 20; i += 1) Code.meteredUrlFetch_('https://example.com/');
+    Code.flushUrlFetchCountAtExit_();
+    expect(store['urlfetch_count_2026-12-21']).toBe('20');
+  });
+
+  it('flushes under the script lock and discards counts when it cannot be obtained', () => {
+    const releaseLock = vi.fn();
+    const tryLock = vi.fn(() => false);
+    global.LockService = { getScriptLock: vi.fn(() => ({ tryLock, releaseLock })) };
+    try {
+      Code.meteredUrlFetch_('https://example.com/');
+      expect(Code.flushUrlFetchCount_()).toBe(false);
+      expect(tryLock).toHaveBeenCalledWith(1000);
+      expect(releaseLock).not.toHaveBeenCalled();
+      expect(store['urlfetch_count_2026-12-21']).toBeUndefined();
+      delete global.LockService;
+      Code.flushUrlFetchCount_();
+      expect(store['urlfetch_count_2026-12-21']).toBeUndefined();
+
+      tryLock.mockReturnValue(true);
+      global.LockService = { getScriptLock: vi.fn(() => ({ tryLock, releaseLock })) };
+      Code.meteredUrlFetch_('https://example.com/');
+      expect(Code.flushUrlFetchCount_()).toBe(true);
+      expect(store['urlfetch_count_2026-12-21']).toBe('1');
+      expect(releaseLock).toHaveBeenCalledTimes(1);
+
+      // Already held by this execution: do not release the outer lock.
+      const outerTryLock = vi.fn(() => true);
+      const outerReleaseLock = vi.fn();
+      global.LockService = {
+        getScriptLock: vi.fn(() => ({
+          tryLock: outerTryLock, releaseLock: outerReleaseLock, hasLock: () => true,
+        })),
+      };
+      Code.meteredUrlFetch_('https://example.com/');
+      expect(Code.flushUrlFetchCount_()).toBe(true);
+      expect(store['urlfetch_count_2026-12-21']).toBe('2');
+      expect(outerTryLock).not.toHaveBeenCalled();
+      expect(outerReleaseLock).not.toHaveBeenCalled();
+    } finally {
+      delete global.LockService;
+    }
+  });
+
+  it('flushes without LockService when it is unavailable', () => {
+    delete global.LockService;
+    Code.meteredUrlFetch_('https://example.com/');
+    expect(Code.flushUrlFetchCount_()).toBe(true);
+    expect(store['urlfetch_count_2026-12-21']).toBe('1');
   });
 
   it('flushes pending counts before stats are read', () => {
