@@ -103,6 +103,78 @@ export const TRACK_NAME_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*\.mp3$/;
 export const TRACKS_CACHE_KEY = 'tracks-map-v1';
 export const TRACKS_CACHE_TTL_SECONDS = 600;
 
+// --- UrlFetch usage meter -------------------------------------------
+// Counts UrlFetchApp.fetch / fetchAll calls per Pacific-time day in
+// script properties (urlfetch_count_YYYY-MM-DD, last 14 days kept),
+// so daily quota consumption can be read back via the authenticated
+// action=urlfetch_stats. Metering is best-effort: any failure is
+// swallowed and never blocks the real request, and metering itself
+// uses no UrlFetch.
+export const urlFetchPacificDate_ = (date = new Date()) => {
+  try {
+    if (typeof Utilities !== 'undefined' && Utilities
+      && typeof Utilities.formatDate === 'function') {
+      return Utilities.formatDate(date, 'America/Los_Angeles', 'yyyy-MM-dd');
+    }
+  } catch (e) { /* fall through to Intl */ }
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Los_Angeles',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(date);
+  const part = (type) => parts.find((p) => p.type === type).value;
+  return `${part('year')}-${part('month')}-${part('day')}`;
+};
+
+export const recordUrlFetch_ = (count = 1) => {
+  try {
+    const n = Math.floor(Number(count));
+    if (!Number.isFinite(n) || n <= 0) return;
+    const props = PropertiesService.getScriptProperties();
+    const today = urlFetchPacificDate_();
+    const key = `urlfetch_count_${today}`;
+    const current = parseInt(props.getProperty(key), 10);
+    props.setProperty(key, String((Number.isFinite(current) && current > 0 ? current : 0) + n));
+    try {
+      if (typeof props.getProperties === 'function'
+        && typeof props.deleteProperty === 'function') {
+        const cutoffDate = new Date(`${today}T00:00:00Z`);
+        cutoffDate.setUTCDate(cutoffDate.getUTCDate() - 13);
+        const cutoff = cutoffDate.toISOString().slice(0, 10);
+        Object.keys(props.getProperties() || {}).forEach((k) => {
+          const m = /^urlfetch_count_(\d{4}-\d{2}-\d{2})$/.exec(k);
+          if (m && m[1] < cutoff) props.deleteProperty(k);
+        });
+      }
+    } catch (e) { /* cleanup is best-effort */ }
+  } catch (e) { /* metering must never block the real request */ }
+};
+
+export const getUrlFetchStats_ = () => {
+  const counts = {};
+  try {
+    const all = PropertiesService.getScriptProperties().getProperties() || {};
+    Object.keys(all).sort().forEach((k) => {
+      const m = /^urlfetch_count_(\d{4}-\d{2}-\d{2})$/.exec(k);
+      if (!m) return;
+      const n = parseInt(all[k], 10);
+      if (Number.isFinite(n)) counts[m[1]] = n;
+    });
+  } catch (e) { /* return whatever was collected */ }
+  return { ok: true, counts };
+};
+
+export const meteredUrlFetch_ = (url, options) => {
+  recordUrlFetch_(1);
+  return options === undefined
+    ? UrlFetchApp.fetch(url)
+    : UrlFetchApp.fetch(url, options);
+};
+
+export const meteredUrlFetchAll_ = (requests) => {
+  recordUrlFetch_(Array.isArray(requests) ? requests.length : 0);
+  return UrlFetchApp.fetchAll(requests);
+};
+
 /**
  * The name of the track folder inside "API". Defaults to
  * "music" and can be overridden with the MUSIC_FOLDER_NAME
@@ -394,12 +466,12 @@ export const verifyIdToken_ = (idToken) => {
   const tokenInfoUrl = `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`;
   let res;
   try {
-    res = UrlFetchApp.fetch(tokenInfoUrl, { muteHttpExceptions: true });
+    res = meteredUrlFetch_(tokenInfoUrl, { muteHttpExceptions: true });
   } catch (err) {
     // A transport-level failure (DNS, connection) is transient;
     // retry once before giving up. HTTP-level failures arrive as
     // a response (muteHttpExceptions) and are not retried.
-    res = UrlFetchApp.fetch(tokenInfoUrl, { muteHttpExceptions: true });
+    res = meteredUrlFetch_(tokenInfoUrl, { muteHttpExceptions: true });
   }
   if (res.getResponseCode() !== 200) throw new Error('token verification failed');
   const payload = JSON.parse(res.getContentText());
@@ -804,7 +876,7 @@ export const syncArchiveMeta_ = (track) => {
   const desired = archiveMetaValues_(track);
   let current = {};
   try {
-    const read = UrlFetchApp.fetch(
+    const read = meteredUrlFetch_(
       `${ARCHIVE_METADATA_BASE_URL}/${encodeURIComponent(identifier)}`,
       { muteHttpExceptions: true },
     );
@@ -826,7 +898,7 @@ export const syncArchiveMeta_ = (track) => {
   if (!patch.length) return { status: 'ok' };
   let res;
   try {
-    res = UrlFetchApp.fetch(
+    res = meteredUrlFetch_(
       `${ARCHIVE_METADATA_BASE_URL}/${encodeURIComponent(identifier)}`,
       {
         method: 'post',
@@ -863,7 +935,7 @@ export const syncArchiveMeta_ = (track) => {
 export const checkArchive_ = (file) => {
   const name = cellText_(file);
   try {
-    const res = UrlFetchApp.fetch(
+    const res = meteredUrlFetch_(
       `${ARCHIVE_METADATA_BASE_URL}/${encodeURIComponent(archiveIdentifier_(name))}`,
       { muteHttpExceptions: true },
     );
@@ -892,7 +964,7 @@ export const uploadToArchive_ = (track, driveFile) => {
   const bytes = driveFile.getBlob().getBytes();
   let res;
   try {
-    res = UrlFetchApp.fetch(
+    res = meteredUrlFetch_(
       `${ARCHIVE_S3_BASE_URL}/${encodeURIComponent(identifier)}/${encodeURIComponent(track.file)}`,
       {
         method: 'put',
@@ -1078,6 +1150,9 @@ export const doPost = (e) => {
     : payload);
 
   try {
+    if (body.action === 'urlfetch_stats') {
+      return json_(out(getUrlFetchStats_()));
+    }
     if (body.action === 'list_tracks') {
       const spreadsheet = openMusicDb_();
       const { tracks } = readTracksSheetAll_(spreadsheet);
