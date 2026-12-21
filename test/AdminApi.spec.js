@@ -353,6 +353,16 @@ describe('share sessions', () => {
       .toMatchObject({ ok: false, status: 401 });
   });
 
+  it('a share token cannot read urlfetch_stats (owner-only)', () => {
+    const owner = signIn();
+    const share = parse(post({ action: 'issue_share', session_token: owner }));
+    expect(parse(post({ action: 'urlfetch_stats', share_token: share.share_token })))
+      .toMatchObject({ ok: false, status: 401 });
+    const viaOwner = parse(post({ action: 'urlfetch_stats', session_token: owner }));
+    expect(viaOwner.ok).toBe(true);
+    expect(viaOwner.counts).toBeTypeOf('object');
+  });
+
   it('revoke_share kills the active link', () => {
     const owner = signIn();
     const share = parse(post({ action: 'issue_share', session_token: owner }));

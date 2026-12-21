@@ -125,31 +125,72 @@ export const urlFetchPacificDate_ = (date = new Date()) => {
   return `${part('year')}-${part('month')}-${part('day')}`;
 };
 
+// Counts are buffered in execution memory and written to script
+// properties only on flush: when 50 or more are pending, when the
+// next fetch happens 10+ seconds after the first pending count, when
+// stats are read, and at the exit of the main entry points
+// (doGet/doPost and the main triggers). A flush is one getProperty +
+// one setProperty per pending day (normally one day), so a busy
+// execution no longer writes properties on every fetch. Counts from
+// an execution that dies before any flush are lost; metering is
+// best-effort and must never break the main flow.
+let urlFetchPending_ = {};
+let urlFetchPendingTotal_ = 0;
+let urlFetchPendingSinceMs_ = 0;
+let urlFetchPrunedDate_ = '';
+
+export const flushUrlFetchCount_ = () => {
+  try {
+    if (!urlFetchPendingTotal_) return true;
+    if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return false;
+    const properties = PropertiesService.getScriptProperties();
+    Object.keys(urlFetchPending_).sort().forEach((date) => {
+      const key = 'urlfetch_count_' + date;
+      const current = parseInt(properties.getProperty(key) || '0', 10);
+      properties.setProperty(key, String((Number.isNaN(current) ? 0 : current) + urlFetchPending_[date]));
+      urlFetchPendingTotal_ -= urlFetchPending_[date];
+      delete urlFetchPending_[date];
+    });
+    if (!urlFetchPendingTotal_) urlFetchPendingSinceMs_ = 0;
+    // Prune keys older than the most recent 14 days (today + 13),
+    // at most once per Pacific day per execution.
+    const today = urlFetchPacificDate_();
+    if (urlFetchPrunedDate_ !== today && properties.getProperties && properties.deleteProperty) {
+      urlFetchPrunedDate_ = today;
+      const cutoffMs = Date.parse(`${today}T00:00:00Z`) - 13 * 24 * 60 * 60 * 1000;
+      Object.keys(properties.getProperties() || {}).forEach((k) => {
+        const match = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+        if (match && Date.parse(`${match[1]}T00:00:00Z`) < cutoffMs) {
+          properties.deleteProperty(k);
+        }
+      });
+    }
+    return !urlFetchPendingTotal_;
+  } catch (err) { /* metering must never break the main flow */ return false; }
+};
+
 export const recordUrlFetch_ = (count = 1) => {
   try {
     const n = Math.floor(Number(count));
-    if (!Number.isFinite(n) || n <= 0) return;
-    const props = PropertiesService.getScriptProperties();
-    const today = urlFetchPacificDate_();
-    const key = `urlfetch_count_${today}`;
-    const current = parseInt(props.getProperty(key), 10);
-    props.setProperty(key, String((Number.isFinite(current) && current > 0 ? current : 0) + n));
-    try {
-      if (typeof props.getProperties === 'function'
-        && typeof props.deleteProperty === 'function') {
-        const cutoffDate = new Date(`${today}T00:00:00Z`);
-        cutoffDate.setUTCDate(cutoffDate.getUTCDate() - 13);
-        const cutoff = cutoffDate.toISOString().slice(0, 10);
-        Object.keys(props.getProperties() || {}).forEach((k) => {
-          const m = /^urlfetch_count_(\d{4}-\d{2}-\d{2})$/.exec(k);
-          if (m && m[1] < cutoff) props.deleteProperty(k);
-        });
-      }
-    } catch (e) { /* cleanup is best-effort */ }
-  } catch (e) { /* metering must never block the real request */ }
+    if (!Number.isFinite(n) || n < 1) return;
+    const nowMs = Date.now();
+    if (urlFetchPendingTotal_ > 0 && urlFetchPendingSinceMs_
+      && nowMs - urlFetchPendingSinceMs_ >= 10000
+      && !flushUrlFetchCount_()) {
+      // Back off after a failed flush instead of retrying the
+      // property write on every following fetch.
+      urlFetchPendingSinceMs_ = nowMs;
+    }
+    if (!urlFetchPendingTotal_) urlFetchPendingSinceMs_ = nowMs;
+    const date = urlFetchPacificDate_(new Date(nowMs));
+    urlFetchPending_[date] = (urlFetchPending_[date] || 0) + n;
+    urlFetchPendingTotal_ += n;
+    if (urlFetchPendingTotal_ >= 50) flushUrlFetchCount_();
+  } catch (err) { /* metering must never break the main flow */ }
 };
 
 export const getUrlFetchStats_ = () => {
+  flushUrlFetchCount_();
   const counts = {};
   try {
     const all = PropertiesService.getScriptProperties().getProperties() || {};
@@ -159,7 +200,7 @@ export const getUrlFetchStats_ = () => {
       const n = parseInt(all[k], 10);
       if (Number.isFinite(n)) counts[m[1]] = n;
     });
-  } catch (e) { /* return whatever was collected */ }
+  } catch (err) { /* return whatever was collected */ }
   return { ok: true, counts };
 };
 
@@ -253,9 +294,13 @@ export const getTracks_ = () => {
 };
 
 export const doGet = (e) => {
-  const { o: output } = (e && e.parameter) || {};
-  if (output === 'rss') return serveRss_();
-  return json_({ ok: false, error: 'unknown output' });
+  try {
+    const { o: output } = (e && e.parameter) || {};
+    if (output === 'rss') return serveRss_();
+    return json_({ ok: false, error: 'unknown output' });
+  } finally {
+    flushUrlFetchCount_();
+  }
 };
 
 /** -----------------------------
@@ -1063,7 +1108,7 @@ export const authError_ = (err) => {
   });
 };
 
-export const doPost = (e) => {
+const doPostInner_ = (e) => {
   let body;
   try {
     body = JSON.parse((e && e.postData && e.postData.contents) || '');
@@ -1097,12 +1142,18 @@ export const doPost = (e) => {
 
   // Issuing and revoking access links requires owner proof
   // (the Google ID token, or the owner session from it); a
-  // share token cannot mint more credentials.
-  if (body.action === 'issue_share' || body.action === 'revoke_share') {
+  // share token cannot mint more credentials. Reading the
+  // UrlFetch consumption counts is owner-only for the same
+  // reason: a share token does not qualify.
+  if (body.action === 'issue_share' || body.action === 'revoke_share'
+    || body.action === 'urlfetch_stats') {
     try {
       requireOwnerAuth_(body);
     } catch (err) {
       return authError_(err);
+    }
+    if (body.action === 'urlfetch_stats') {
+      return json_(getUrlFetchStats_());
     }
     try {
       const result = withScriptLock_(() => {
@@ -1150,9 +1201,6 @@ export const doPost = (e) => {
     : payload);
 
   try {
-    if (body.action === 'urlfetch_stats') {
-      return json_(out(getUrlFetchStats_()));
-    }
     if (body.action === 'list_tracks') {
       const spreadsheet = openMusicDb_();
       const { tracks } = readTracksSheetAll_(spreadsheet);
@@ -1222,6 +1270,14 @@ export const doPost = (e) => {
     return json_({ ok: false, error: err.message });
   }
   return json_({ ok: false, error: 'unknown action' });
+};
+
+export const doPost = (e) => {
+  try {
+    return doPostInner_(e);
+  } finally {
+    flushUrlFetchCount_();
+  }
 };
 
 export const json_ = (obj) => ContentService
