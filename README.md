@@ -49,6 +49,7 @@ Other Script Properties:
 - `AVAILABLE_GMAILS`: Comma-separated list of allowed Google accounts.
 - `GOOGLE_OAUTH_CLIENT_ID`: OAuth client ID shared with the other apps.
 - `IA_ACCESS_KEY` and `IA_SECRET_KEY`: Internet Archive S3 keys. Only the owner should set them. Publishing still runs without these keys.
+- `URLFETCH_STATS_TOKEN` (optional): Dedicated token for `action=urlfetch_stats` (UrlFetch consumption counts) only, sent as `token` on GET or POST. It unlocks nothing else; while unset, the token entry rejects every request and the counts stay owner-only.
 - `MUSIC_FOLDER_NAME` (optional): The music folder name. The default is `music`. Use `music-staging` in staging to keep it separate from production.
 
 The tokeninfo check and Internet Archive uploads need the `script.external_request` scope. After merging the change that adds this scope, run a function once from the editor in both projects and grant access again.

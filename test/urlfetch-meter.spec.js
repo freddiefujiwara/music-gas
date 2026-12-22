@@ -223,6 +223,54 @@ describe('UrlFetch meter', () => {
     });
   });
 
+  it('serves urlfetch_stats behind URLFETCH_STATS_TOKEN only (GET and POST)', () => {
+    store.URLFETCH_STATS_TOKEN = 'stats-token';
+    store['urlfetch_count_2026-12-20'] = '4';
+    const viaGet = Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'stats-token' },
+    });
+    expect(JSON.parse(viaGet.content)).toEqual({
+      ok: true,
+      counts: { '2026-12-20': 4 },
+    });
+    const viaPost = Code.doPost({
+      postData: {
+        contents: JSON.stringify({ action: 'urlfetch_stats', token: 'stats-token' }),
+      },
+    });
+    expect(JSON.parse(viaPost.content)).toEqual({
+      ok: true,
+      counts: { '2026-12-20': 4 },
+    });
+    // Wrong length, same-length mismatch, and missing token all fail.
+    for (const token of ['wrong', 'stats-tokem', undefined]) {
+      const denied = Code.doGet({ parameter: { action: 'urlfetch_stats', token } });
+      expect(JSON.parse(denied.content)).toMatchObject({ ok: false, status: 401 });
+    }
+    // The stats token unlocks nothing else.
+    const other = Code.doPost({
+      postData: {
+        contents: JSON.stringify({ action: 'issue_share', token: 'stats-token' }),
+      },
+    });
+    expect(JSON.parse(other.content)).toMatchObject({ ok: false, status: 401 });
+  });
+
+  it('fails the stats token entry closed while URLFETCH_STATS_TOKEN is unset or empty', () => {
+    store['urlfetch_count_2026-12-20'] = '4';
+    for (const token of ['stats-token', 'anything']) {
+      const denied = Code.doGet({ parameter: { action: 'urlfetch_stats', token } });
+      expect(JSON.parse(denied.content)).toMatchObject({ ok: false, status: 401 });
+    }
+    store.URLFETCH_STATS_TOKEN = '';
+    const denied = Code.doPost({
+      postData: {
+        contents: JSON.stringify({ action: 'urlfetch_stats', token: '' }),
+      },
+    });
+    expect(JSON.parse(denied.content)).toMatchObject({ ok: false, status: 401 });
+  });
+
   it('rejects action=urlfetch_stats with only a share token', () => {
     const out = Code.doPost({
       postData: {

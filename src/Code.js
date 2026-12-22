@@ -106,8 +106,11 @@ export const TRACKS_CACHE_TTL_SECONDS = 600;
 // --- UrlFetch usage meter -------------------------------------------
 // Counts UrlFetchApp.fetch / fetchAll calls per Pacific-time day in
 // script properties (urlfetch_count_YYYY-MM-DD, last 14 days kept),
-// so daily quota consumption can be read back via the authenticated
-// action=urlfetch_stats. Metering is best-effort: any failure is
+// so daily quota consumption can be read back via
+// action=urlfetch_stats, behind the owner authentication or the
+// dedicated URLFETCH_STATS_TOKEN script property (stats only: that
+// token unlocks nothing else, and while it is unset the token
+// entry fails closed). Metering is best-effort: any failure is
 // swallowed and never blocks the real request, and metering itself
 // uses no UrlFetch.
 export const urlFetchPacificDate_ = (date = new Date()) => {
@@ -263,6 +266,21 @@ export const getUrlFetchStats_ = () => {
   return { ok: true, counts };
 };
 
+// Constant-time check of the dedicated stats token, mirroring
+// statusboard-gas: unset/empty property, a non-string or
+// wrong-length candidate, and any mismatch all fail closed.
+export const urlFetchStatsTokenMatches_ = (provided) => {
+  const expected = PropertiesService.getScriptProperties()
+    .getProperty('URLFETCH_STATS_TOKEN');
+  if (typeof provided !== 'string' || typeof expected !== 'string'
+    || !expected || provided.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < provided.length; i += 1) {
+    diff |= provided.charCodeAt(i) ^ expected.charCodeAt(i);
+  }
+  return diff === 0;
+};
+
 export const meteredUrlFetch_ = (url, options) => {
   recordUrlFetch_(1);
   return options === undefined
@@ -354,8 +372,17 @@ export const getTracks_ = () => {
 
 export const doGet = (e) => {
   try {
-    const { o: output } = (e && e.parameter) || {};
-    if (output === 'rss') return serveRss_();
+    const parameter = (e && e.parameter) || {};
+    // Stats-only entry for the UrlFetch collector: the dedicated
+    // token reads the counts and nothing else (no owner session
+    // is minted or accepted here).
+    if (parameter.action === 'urlfetch_stats') {
+      if (!urlFetchStatsTokenMatches_(parameter.token)) {
+        return json_({ ok: false, status: 401, error: 'unauthorized' });
+      }
+      return json_(getUrlFetchStats_());
+    }
+    if (parameter.o === 'rss') return serveRss_();
     return json_({ ok: false, error: 'unknown output' });
   } finally {
     flushUrlFetchCountAtExit_();
@@ -1202,8 +1229,13 @@ const doPostInner_ = (e) => {
   // Issuing and revoking access links requires owner proof
   // (the Google ID token, or the owner session from it); a
   // share token cannot mint more credentials. Reading the
-  // UrlFetch consumption counts is owner-only for the same
-  // reason: a share token does not qualify.
+  // UrlFetch consumption counts takes the same owner proof, or
+  // the dedicated URLFETCH_STATS_TOKEN (stats only); a share
+  // token does not qualify either way.
+  if (body.action === 'urlfetch_stats'
+    && urlFetchStatsTokenMatches_(body.token)) {
+    return json_(getUrlFetchStats_());
+  }
   if (body.action === 'issue_share' || body.action === 'revoke_share'
     || body.action === 'urlfetch_stats') {
     try {
