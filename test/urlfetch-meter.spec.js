@@ -1,7 +1,45 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as Code from '../src/Code.js';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 
 // Dummy values only.
+
+// A throwaway RSA key stands in for Google's signing key: tests mint
+// real RS256 ID tokens and seed the public half as the JWKS script
+// property, exactly like production after a key fetch. Dummy data only.
+const { publicKey: testPublicKey, privateKey: testPrivateKey } =
+  generateKeyPairSync('rsa', { modulusLength: 2048 });
+const TEST_KID = 'test-key-1';
+const TEST_JWK = {
+  ...testPublicKey.export({ format: 'jwk' }),
+  kid: TEST_KID,
+  alg: 'RS256',
+  use: 'sig',
+};
+const TEST_JWKS = JSON.stringify({ keys: [TEST_JWK] });
+const base64Url = (value) => Buffer.from(
+  typeof value === 'string' ? value : JSON.stringify(value),
+  'utf8',
+).toString('base64url');
+const makeIdToken = (claims = {}, header = {}) => {
+  const now = Math.floor(Date.now() / 1000);
+  const signingInput = [
+    base64Url({ alg: 'RS256', typ: 'JWT', kid: TEST_KID, ...header }),
+    base64Url({
+      iss: 'https://accounts.google.com',
+      aud: 'client-123',
+      exp: now + 3600,
+      iat: now,
+      email_verified: 'true',
+      email: 'owner@example.com',
+      ...claims,
+    }),
+  ].join('.');
+  const signature = sign('sha256', Buffer.from(signingInput, 'utf8'), testPrivateKey)
+    .toString('base64url');
+  return signingInput + '.' + signature;
+};
+
 let store;
 
 const pacificFormatDate = (date, timeZone) => {
@@ -31,6 +69,7 @@ beforeEach(() => {
   store = {
     AVAILABLE_GMAILS: 'owner@example.com',
     GOOGLE_OAUTH_CLIENT_ID: 'client-123',
+    GOOGLE_JWKS_JSON: TEST_JWKS,
   };
   global.PropertiesService = {
     getScriptProperties: vi.fn(() => ({
@@ -40,23 +79,15 @@ beforeEach(() => {
       deleteProperty: vi.fn((k) => { delete store[k]; }),
     })),
   };
-  global.Utilities = { formatDate: vi.fn(pacificFormatDate) };
+  global.Utilities = {
+    formatDate: vi.fn(pacificFormatDate),
+    DigestAlgorithm: { SHA_256: 'SHA_256' },
+    Charset: { UTF_8: 'UTF_8' },
+    computeDigest: (algo, input) =>
+      [...createHash('sha256').update(String(input), 'utf8').digest()],
+  };
   global.UrlFetchApp = {
-    fetch: vi.fn((url) => {
-      if (String(url).startsWith('https://oauth2.googleapis.com/tokeninfo')) {
-        return {
-          getResponseCode: () => 200,
-          getContentText: () => JSON.stringify({
-            iss: 'https://accounts.google.com',
-            aud: 'client-123',
-            exp: Math.floor(Date.now() / 1000) + 3600,
-            email_verified: 'true',
-            email: 'owner@example.com',
-          }),
-        };
-      }
-      return { getResponseCode: () => 200, getContentText: () => '{}' };
-    }),
+    fetch: vi.fn(() => ({ getResponseCode: () => 200, getContentText: () => '{}' })),
     fetchAll: vi.fn((reqs) => reqs.map(() => ({}))),
   };
   global.ContentService = {
@@ -114,14 +145,15 @@ describe('UrlFetch meter', () => {
     store['urlfetch_count_2026-12-20'] = '4';
     const out = Code.doPost({
       postData: {
-        contents: JSON.stringify({ action: 'urlfetch_stats', idToken: 'good-token' }),
+        contents: JSON.stringify({ action: 'urlfetch_stats', idToken: makeIdToken() }),
       },
     });
-    // The tokeninfo verification fetch itself is counted for today.
+    // Local ID-token verification spends no UrlFetch.
     expect(JSON.parse(out.content)).toEqual({
       ok: true,
-      counts: { '2026-12-20': 4, '2026-12-21': 1 },
+      counts: { '2026-12-20': 4 },
     });
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
 
   it('rejects action=urlfetch_stats without auth', () => {

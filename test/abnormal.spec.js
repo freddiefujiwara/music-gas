@@ -1,11 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import * as Code from '../src/Code.js';
 
 // Abnormal-case tests: the inputs from outside this code are the
 // music-db sheet cell values (a cell can hold a string, a number,
 // a boolean, a Date or nothing, whatever column it sits in), the
-// Internet Archive / Google tokeninfo API responses, and the
+// Internet Archive API responses, Google ID token claims, and the
 // music-admin API's JSON body. None of those are guaranteed to
 // carry the type the shaping code expects, and a JSON payload can
 // even carry an object whose toString is not callable
@@ -14,6 +14,43 @@ import * as Code from '../src/Code.js';
 // reads as absent, and one broken row never takes the RSS feed,
 // the article generation or the admin API down with it.
 const evil = JSON.parse('{"toString": []}');
+
+// A throwaway RSA key stands in for Google's signing key: tests mint
+// real RS256 ID tokens and seed the public half as the JWKS script
+// property, exactly like production after a key fetch. Dummy data only.
+const { publicKey: testPublicKey, privateKey: testPrivateKey } =
+  generateKeyPairSync('rsa', { modulusLength: 2048 });
+const TEST_KID = 'test-key-1';
+const TEST_JWK = {
+  ...testPublicKey.export({ format: 'jwk' }),
+  kid: TEST_KID,
+  alg: 'RS256',
+  use: 'sig',
+};
+const TEST_JWKS = JSON.stringify({ keys: [TEST_JWK] });
+const base64Url = (value) => Buffer.from(
+  typeof value === 'string' ? value : JSON.stringify(value),
+  'utf8',
+).toString('base64url');
+const makeIdToken = (claims = {}, header = {}) => {
+  const now = Math.floor(Date.now() / 1000);
+  const signingInput = [
+    base64Url({ alg: 'RS256', typ: 'JWT', kid: TEST_KID, ...header }),
+    base64Url({
+      iss: 'https://accounts.google.com',
+      aud: 'client-123',
+      exp: now + 3600,
+      iat: now,
+      email_verified: 'true',
+      email: 'owner@example.com',
+      ...claims,
+    }),
+  ].join('.');
+  const signature = sign('sha256', Buffer.from(signingInput, 'utf8'), testPrivateKey)
+    .toString('base64url');
+  return signingInput + '.' + signature;
+};
+
 
 const HEADER = ['file', 'title', 'description', 'instagram', 'suno', 'youtube',
   'published_at', 'duration_sec', 'lyrics', 'sort', 'published'];
@@ -58,7 +95,6 @@ const makeSheet = (rows) => {
 
 let props;
 let sheets;
-let tokenPayload;
 let iaFiles;
 let uuidCounter;
 
@@ -74,13 +110,7 @@ beforeEach(() => {
     ARTICLE_DOC_ID: 'doc-id',
     AVAILABLE_GMAILS: 'owner@example.com',
     GOOGLE_OAUTH_CLIENT_ID: 'client-123',
-  };
-  tokenPayload = {
-    iss: 'https://accounts.google.com',
-    aud: 'client-123',
-    exp: Math.floor(Date.now() / 1000) + 3600,
-    email_verified: 'true',
-    email: 'owner@example.com',
+    GOOGLE_JWKS_JSON: TEST_JWKS,
   };
   iaFiles = [];
   uuidCounter = 0;
@@ -97,6 +127,7 @@ beforeEach(() => {
   global.PropertiesService = {
     getScriptProperties: vi.fn(() => ({
       getProperty: vi.fn((key) => (key in props ? props[key] : null)),
+      setProperty: vi.fn((key, value) => { props[key] = value; }),
     })),
   };
   global.SpreadsheetApp = {
@@ -110,12 +141,6 @@ beforeEach(() => {
   };
   global.UrlFetchApp = {
     fetch: vi.fn((url) => {
-      if (url.startsWith('https://oauth2.googleapis.com/tokeninfo')) {
-        return {
-          getResponseCode: () => 200,
-          getContentText: () => JSON.stringify(tokenPayload),
-        };
-      }
       if (url.startsWith('https://archive.org/metadata/')) {
         return {
           getResponseCode: () => 200,
@@ -129,6 +154,7 @@ beforeEach(() => {
     formatDate: vi.fn((date) => date.toISOString().slice(0, 10)),
     computeDigest: vi.fn((algo, input) => [...createHash('sha256').update(String(input)).digest()]),
     DigestAlgorithm: { SHA_256: 'SHA_256' },
+    Charset: { UTF_8: 'UTF_8' },
     getUuid: vi.fn(() => `00000000-0000-4000-8000-${String(++uuidCounter).padStart(12, '0')}`),
   };
   global.CacheService = {
@@ -238,7 +264,7 @@ describe('unstringifiable cell values (toString is not callable)', () => {
       row({ title: evil }),
       row({ file: 'b.mp3', title: '曲B', sort: 2 }),
     ]);
-    const session = parse(post({ action: 'exchange_session', idToken: 'good' }));
+    const session = parse(post({ action: 'exchange_session', idToken: makeIdToken() }));
     expect(session.ok).toBe(true);
     const res = parse(post({
       action: 'list_tracks', session_token: session.session_token,
@@ -303,22 +329,25 @@ describe('bare Number() coercions must not fabricate values', () => {
   });
 });
 
-describe('tokeninfo payload coercions', () => {
+describe('ID token claim coercions', () => {
   it('an unstringifiable exp reads as an expired token', () => {
-    tokenPayload = { ...tokenPayload, exp: evil };
-    const res = parse(post({ action: 'exchange_session', idToken: 'good' }));
+    const res = parse(post({
+      action: 'exchange_session', idToken: makeIdToken({ exp: evil }),
+    }));
     expect(res).toMatchObject({ ok: false, status: 401, error: 'token expired' });
   });
 
   it('an array exp does not become a far-future expiry', () => {
-    tokenPayload = { ...tokenPayload, exp: [9999999999] };
-    const res = parse(post({ action: 'exchange_session', idToken: 'good' }));
+    const res = parse(post({
+      action: 'exchange_session', idToken: makeIdToken({ exp: [9999999999] }),
+    }));
     expect(res).toMatchObject({ ok: false, status: 401, error: 'token expired' });
   });
 
   it('an unstringifiable email reads as a missing email', () => {
-    tokenPayload = { ...tokenPayload, email: evil };
-    const res = parse(post({ action: 'exchange_session', idToken: 'good' }));
+    const res = parse(post({
+      action: 'exchange_session', idToken: makeIdToken({ email: evil }),
+    }));
     expect(res).toMatchObject({ ok: false, status: 401, error: 'missing email' });
   });
 });

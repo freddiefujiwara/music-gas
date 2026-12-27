@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import * as Code from '../src/Code.js';
 
 const TRACK_HEADER = ['file', 'title', 'description', 'instagram', 'suno', 'youtube',
@@ -53,19 +53,46 @@ let sheets;
 let spreadsheet;
 let driveFiles;
 let musicFolderFiles;
-let tokenPayload;
-let tokenHttpCode;
 let fetchHandler;
 let uuidCounter;
 let scriptCacheStore;
 
-const validPayload = () => ({
-  iss: 'https://accounts.google.com',
-  aud: 'client-123',
-  exp: Math.floor(Date.now() / 1000) + 3600,
-  email_verified: 'true',
-  email: 'owner@example.com',
-});
+
+// A throwaway RSA key stands in for Google's signing key: tests mint
+// real RS256 ID tokens and seed the public half as the JWKS script
+// property, exactly like production after a key fetch. Dummy data only.
+const { publicKey: testPublicKey, privateKey: testPrivateKey } =
+  generateKeyPairSync('rsa', { modulusLength: 2048 });
+const TEST_KID = 'test-key-1';
+const TEST_JWK = {
+  ...testPublicKey.export({ format: 'jwk' }),
+  kid: TEST_KID,
+  alg: 'RS256',
+  use: 'sig',
+};
+const TEST_JWKS = JSON.stringify({ keys: [TEST_JWK] });
+const base64Url = (value) => Buffer.from(
+  typeof value === 'string' ? value : JSON.stringify(value),
+  'utf8',
+).toString('base64url');
+const makeIdToken = (claims = {}, header = {}) => {
+  const now = Math.floor(Date.now() / 1000);
+  const signingInput = [
+    base64Url({ alg: 'RS256', typ: 'JWT', kid: TEST_KID, ...header }),
+    base64Url({
+      iss: 'https://accounts.google.com',
+      aud: 'client-123',
+      exp: now + 3600,
+      iat: now,
+      email_verified: 'true',
+      email: 'owner@example.com',
+      ...claims,
+    }),
+  ].join('.');
+  const signature = sign('sha256', Buffer.from(signingInput, 'utf8'), testPrivateKey)
+    .toString('base64url');
+  return signingInput + '.' + signature;
+};
 
 const post = (body) => Code.doPost({
   postData: { contents: typeof body === 'string' ? body : JSON.stringify(body) },
@@ -121,6 +148,7 @@ beforeEach(() => {
     ARTICLE_DOC_ID: 'doc-id',
     AVAILABLE_GMAILS: 'owner@example.com, second@example.com',
     GOOGLE_OAUTH_CLIENT_ID: 'client-123',
+    GOOGLE_JWKS_JSON: TEST_JWKS,
     MUSIC_CACHE_FOLDER_NAME: 'music-cache-test',
   };
   sheets = {
@@ -148,23 +176,19 @@ beforeEach(() => {
     }),
   };
   buildDrive();
-  tokenPayload = validPayload();
-  tokenHttpCode = 200;
   uuidCounter = 0;
   scriptCacheStore = new Map();
+  // Sign-in verification is local (known kid): any fetch here is an
+  // Internet Archive call a test opted into, or a JWKS refresh.
   fetchHandler = (url) => {
-    if (url.startsWith('https://oauth2.googleapis.com/tokeninfo')) {
-      return {
-        getResponseCode: () => tokenHttpCode,
-        getContentText: () => JSON.stringify(tokenPayload),
-      };
-    }
     throw new Error(`unexpected fetch: ${url}`);
   };
 
   global.PropertiesService = {
     getScriptProperties: vi.fn(() => ({
       getProperty: vi.fn((key) => (key in props ? props[key] : null)),
+      setProperty: vi.fn((key, value) => { props[key] = value; }),
+      deleteProperty: vi.fn((key) => { delete props[key]; }),
     })),
   };
   global.SpreadsheetApp = { openById: vi.fn(() => spreadsheet) };
@@ -189,6 +213,7 @@ beforeEach(() => {
     formatDate: vi.fn((date) => date.toISOString().slice(0, 10)),
     computeDigest: vi.fn((algo, input) => [...createHash('sha256').update(String(input)).digest()]),
     DigestAlgorithm: { SHA_256: 'SHA_256' },
+    Charset: { UTF_8: 'UTF_8' },
     getUuid: vi.fn(() => `00000000-0000-4000-8000-${String(++uuidCounter).padStart(12, '0')}`),
     newBlob: vi.fn((bytes, type, name) => ({
       getBytes: () => bytes,
@@ -219,7 +244,7 @@ beforeEach(() => {
 
 /** Signs in through the real exchange flow and returns the session token. */
 const signIn = () => {
-  const res = parse(post({ action: 'exchange_session', idToken: 'good-token' }));
+  const res = parse(post({ action: 'exchange_session', idToken: makeIdToken() }));
   expect(res.ok).toBe(true);
   return res.session_token;
 };
@@ -234,45 +259,79 @@ describe('doPost body parsing and auth', () => {
       .toMatchObject({ ok: false, status: 401, error: 'missing id token' });
   });
 
-  it('rejects a token the verifier endpoint refuses', () => {
-    tokenHttpCode = 400;
-    expect(parse(post({ action: 'list_tracks', idToken: 'bad' })))
+  it('rejects a token with a tampered payload', () => {
+    const [header, , signature] = makeIdToken().split('.');
+    const forged = [
+      header,
+      base64Url({
+        iss: 'https://accounts.google.com',
+        aud: 'client-123',
+        exp: Math.floor(Date.now() / 1000) + 3600,
+        email_verified: true,
+        email: 'owner@example.com',
+      }),
+      signature,
+    ].join('.');
+    expect(parse(post({ action: 'list_tracks', idToken: forged })))
       .toMatchObject({ ok: false, status: 401, error: 'token verification failed' });
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
 
   it('rejects tokens with wrong iss / aud / expiry / verification', () => {
-    tokenPayload = { ...validPayload(), iss: 'https://evil.example' };
-    expect(parse(post({ action: 'list_tracks', idToken: 'x' })))
-      .toMatchObject({ ok: false, error: 'invalid iss' });
-    tokenPayload = { ...validPayload(), aud: 'someone-else' };
-    expect(parse(post({ action: 'list_tracks', idToken: 'x' })))
-      .toMatchObject({ ok: false, error: 'invalid aud' });
-    tokenPayload = { ...validPayload(), exp: Math.floor(Date.now() / 1000) - 10 };
-    expect(parse(post({ action: 'list_tracks', idToken: 'x' })))
-      .toMatchObject({ ok: false, error: 'token expired' });
-    tokenPayload = { ...validPayload(), email_verified: false };
-    expect(parse(post({ action: 'list_tracks', idToken: 'x' })))
-      .toMatchObject({ ok: false, error: 'email not verified' });
+    expect(parse(post({
+      action: 'list_tracks',
+      idToken: makeIdToken({ iss: 'https://evil.example' }),
+    }))).toMatchObject({ ok: false, error: 'invalid iss' });
+    expect(parse(post({
+      action: 'list_tracks',
+      idToken: makeIdToken({ aud: 'someone-else' }),
+    }))).toMatchObject({ ok: false, error: 'invalid aud' });
+    expect(parse(post({
+      action: 'list_tracks',
+      idToken: makeIdToken({ exp: Math.floor(Date.now() / 1000) - 3600 }),
+    }))).toMatchObject({ ok: false, error: 'token expired' });
+    expect(parse(post({
+      action: 'list_tracks',
+      idToken: makeIdToken({ email_verified: false }),
+    }))).toMatchObject({ ok: false, error: 'email not verified' });
   });
 
   it('rejects a valid token for a non-allowlisted email with 403', () => {
-    tokenPayload = { ...validPayload(), email: 'stranger@example.com' };
-    expect(parse(post({ action: 'list_tracks', idToken: 'x' })))
+    const idToken = makeIdToken({ email: 'stranger@example.com' });
+    expect(parse(post({ action: 'list_tracks', idToken })))
       .toMatchObject({ ok: false, status: 403, error: 'forbidden email' });
   });
 
-  it('retries the tokeninfo fetch once on a transport failure', () => {
-    let calls = 0;
-    const base = fetchHandler;
-    fetchHandler = (url, opts) => {
-      if (url.startsWith('https://oauth2.googleapis.com/tokeninfo')) {
-        calls += 1;
-        if (calls === 1) throw new Error('dns blew up');
-      }
-      return base(url, opts);
+  it('signs in locally without any UrlFetch for a known kid', () => {
+    expect(parse(post({ action: 'list_tracks', idToken: makeIdToken() })).ok)
+      .toBe(true);
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('fetches and caches the JWKS once for an unknown kid', () => {
+    delete props.GOOGLE_JWKS_JSON;
+    const fetched = JSON.stringify({ keys: [{ ...TEST_JWK, kid: 'rotated-key' }] });
+    fetchHandler = (url) => {
+      expect(url).toBe('https://www.googleapis.com/oauth2/v3/certs');
+      return {
+        getResponseCode: () => 200,
+        getContentText: () => fetched,
+      };
     };
-    expect(parse(post({ action: 'list_tracks', idToken: 'x' })).ok).toBe(true);
-    expect(calls).toBe(2);
+    const idToken = makeIdToken({}, { kid: 'rotated-key' });
+    expect(parse(post({ action: 'list_tracks', idToken })).ok).toBe(true);
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+    expect(props.GOOGLE_JWKS_JSON).toBe(fetched);
+    // The cached keys serve the next sign-in locally.
+    expect(parse(post({ action: 'list_tracks', idToken })).ok).toBe(true);
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails closed for an unknown kid when the JWKS fetch fails', () => {
+    delete props.GOOGLE_JWKS_JSON;
+    const idToken = makeIdToken({}, { kid: 'unknown-key' });
+    expect(parse(post({ action: 'list_tracks', idToken })))
+      .toMatchObject({ ok: false, status: 401, error: 'token verification failed' });
   });
 
   it('rejects an unknown action after auth', () => {
@@ -289,7 +348,7 @@ describe('doPost body parsing and auth', () => {
 
 describe('owner sessions', () => {
   it('exchange_session issues a 30-day session stored hashed in music-db', () => {
-    const res = parse(post({ action: 'exchange_session', idToken: 'good' }));
+    const res = parse(post({ action: 'exchange_session', idToken: makeIdToken() }));
     expect(res.ok).toBe(true);
     expect(res.session_token).toHaveLength(64);
     expect(res.ttl_seconds).toBe(30 * 24 * 60 * 60);
@@ -713,12 +772,6 @@ describe('Internet Archive', () => {
   it('check_archive action answers through doPost', () => {
     const token = signIn();
     fetchHandler = (url) => {
-      if (url.startsWith('https://oauth2.googleapis.com/tokeninfo')) {
-        return {
-          getResponseCode: () => tokenHttpCode,
-          getContentText: () => JSON.stringify(tokenPayload),
-        };
-      }
       return {
         getResponseCode: () => 200,
         getContentText: () => JSON.stringify({ files: [{ name: 'a.mp3', size: 3 }] }),
@@ -778,12 +831,6 @@ describe('publish / unpublish', () => {
     props.IA_ACCESS_KEY = 'access-key';
     props.IA_SECRET_KEY = 'secret-key';
     fetchHandler = (url) => {
-      if (url.startsWith('https://oauth2.googleapis.com/tokeninfo')) {
-        return {
-          getResponseCode: () => tokenHttpCode,
-          getContentText: () => JSON.stringify(tokenPayload),
-        };
-      }
       if (url.startsWith('https://archive.org/metadata/')) {
         return {
           getResponseCode: () => 200,
