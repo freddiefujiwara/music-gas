@@ -48,11 +48,12 @@ Other Script Properties:
 
 - `AVAILABLE_GMAILS`: Comma-separated list of allowed Google accounts.
 - `GOOGLE_OAUTH_CLIENT_ID`: OAuth client ID shared with the other apps.
+- `GOOGLE_JWKS_JSON` (optional): Cached Google signing keys (JWKS). ID tokens are verified locally (RS256) against these keys, then an embedded key snapshot, so sign-in spends no UrlFetch and keeps working while the UrlFetch quota is exhausted. Only an unknown `kid` (key rotation) fetches the current JWKS once and caches it here; if that fetch fails, verification fails closed.
 - `IA_ACCESS_KEY` and `IA_SECRET_KEY`: Internet Archive S3 keys. Only the owner should set them. Publishing still runs without these keys.
 - `URLFETCH_STATS_TOKEN` (optional): Dedicated token for `action=urlfetch_stats` (UrlFetch consumption counts) only, sent as `token` on GET or POST. It unlocks nothing else; while unset, the token entry rejects every request and the counts stay owner-only.
 - `MUSIC_FOLDER_NAME` (optional): The music folder name. The default is `music`. Use `music-staging` in staging to keep it separate from production.
 
-The tokeninfo check and Internet Archive uploads need the `script.external_request` scope. After merging the change that adds this scope, run a function once from the editor in both projects and grant access again.
+The occasional JWKS refresh (unknown `kid` only) and Internet Archive uploads need the `script.external_request` scope. After merging the change that adds this scope, run a function once from the editor in both projects and grant access again.
 
 ## Podcast RSS
 
