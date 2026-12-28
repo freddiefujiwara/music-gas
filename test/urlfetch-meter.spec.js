@@ -169,33 +169,30 @@ describe('UrlFetch meter', () => {
     expect(store['urlfetch_count_2026-12-21']).toBe('50');
   });
 
-  it('flushes 10+ seconds after the first pending count only once 20 are pending', () => {
+  it('flush minimum is 1: flushes 10+ seconds after the first pending count', () => {
     Code.meteredUrlFetch_('https://example.com/');
     vi.advanceTimersByTime(9999);
     Code.meteredUrlFetch_('https://example.com/');
     expect(store['urlfetch_count_2026-12-21']).toBeUndefined();
     vi.advanceTimersByTime(1);
-    // 10+ seconds elapsed but only 2 pending (< 20): no flush.
+    // Flush minimum is 1 (2026-12-28): pending counts flush once
+    // 10+ seconds have elapsed.
     Code.meteredUrlFetch_('https://example.com/');
-    expect(store['urlfetch_count_2026-12-21']).toBeUndefined();
+    expect(store['urlfetch_count_2026-12-21']).toBe('2');
     for (let i = 0; i < 17; i += 1) Code.meteredUrlFetch_('https://example.com/');
-    expect(store['urlfetch_count_2026-12-21']).toBeUndefined();
-    // Now 20 are pending and 10+ seconds have elapsed: the next
-    // fetch flushes the 20; the newest count stays buffered.
     Code.meteredUrlFetch_('https://example.com/');
-    expect(store['urlfetch_count_2026-12-21']).toBe('20');
+    expect(store['urlfetch_count_2026-12-21']).toBe('2');
     Code.flushUrlFetchCount_();
     expect(store['urlfetch_count_2026-12-21']).toBe('21');
   });
 
-  it('discards fewer than 20 pending at entry exit, flushes at 20', () => {
-    for (let i = 0; i < 19; i += 1) Code.meteredUrlFetch_('https://example.com/');
+  it('exit flush writes even a single pending count', () => {
     Code.flushUrlFetchCountAtExit_();
     expect(store['urlfetch_count_2026-12-21']).toBeUndefined();
-    // Discarded, not kept for a later flush.
-    Code.flushUrlFetchCount_();
-    expect(store['urlfetch_count_2026-12-21']).toBeUndefined();
-    for (let i = 0; i < 20; i += 1) Code.meteredUrlFetch_('https://example.com/');
+    Code.meteredUrlFetch_('https://example.com/');
+    Code.flushUrlFetchCountAtExit_();
+    expect(store['urlfetch_count_2026-12-21']).toBe('1');
+    for (let i = 0; i < 19; i += 1) Code.meteredUrlFetch_('https://example.com/');
     Code.flushUrlFetchCountAtExit_();
     expect(store['urlfetch_count_2026-12-21']).toBe('20');
   });
